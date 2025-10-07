@@ -1,0 +1,323 @@
+#include "modem.h"
+#include "logging.h"
+#include "helpers.h"
+#include "rtc_shared.h"
+#include "utilities.h"
+
+extern int globalRetry;
+extern char responseBuffer[256];
+extern bool timeUpdatedFromNetwork;
+const char* SERVER_IP = "3.75.223.188";  // Replace with your server IP
+constexpr uint16_t SERVER_PORT = 38411;
+
+void modemReset() {
+    //Serial.println("Resetting modem...");
+    logMessage("Resetting modem...");
+    digitalWrite(BOARD_MODEM_PWR_PIN, LOW);
+    delay(100);
+    digitalWrite(BOARD_MODEM_PWR_PIN, HIGH);
+    delay(1000);
+    digitalWrite(BOARD_MODEM_PWR_PIN, LOW);
+    Serial.println("Modem reset completed.");
+    logMessage("Modem reset completed.");
+}
+
+
+
+bool modemInit() {
+    delay(2000);
+    if (!sendATCommand("AT+CPIN?", "READY" ,2000, 1, false)) {
+        Serial.println("AT+CPIN Failed");
+        logMessage("AT+CPIN Failed");
+        return false;} ;    // 
+    delay(1000);
+    if (!sendATCommand("AT+CNMP=38", "OK" ,1000, 1, false)) {
+        logMessage("AT+CNMP=38Failed");
+        Serial.println("AT+CNMP=38 Failed");
+        return false;}   // Configuring LTE-M
+    delay(1000);
+    if (!sendATCommand("AT+CFUN=1", "OK" ,1000, 1, false))   {
+        logMessage("AT+CFUN Failed");
+        Serial.println("AT+CFUN Failed");
+        return false;}     // enableable RF
+    delay(1000);
+    if (!sendATCommand("AT+CSQ", "OK" ,1000, 1, false))   {return false;}  // check signal quality    better logic here we need to parse 
+    delay(1000);
+    if (!sendATCommand("AT+CGATT?", "1" ,1000, 3, false))   {return false;}   // chose LTEM  ???
+    delay(1000);
+    if (!sendATCommand("AT+CGNAPN", "1" ,1000, 1, false))   {return false;}   // query APN
+    delay(1000);
+    if (!sendATCommand("AT+CNCFG=0,1,\"IOT\"", "OK" ,1000, 1, true))   {return false;}     // check signal quality
+    delay(1000);
+    if (!sendATCommand("AT+CNACT=0,1", "OK", 1000, 1,false))   {return false;}  
+    delay(1000);
+    if (!sendATCommand("AT+CNACT?", "OK", 1000, 1,false))   {return false;} 
+    delay(200);
+    if (!sendATCommand("AT+CREG?", "0,1", 1000, 1, false))   {return false;} 
+    delay(200); 
+    timeUpdatedFromNetwork = setTime();
+    if (!timeUpdatedFromNetwork) {
+        Serial.println("Failed to update time from network");
+        return false;
+    }
+    delay(200);   
+    return true;
+}
+
+void modemStartupProcedure(){
+    int retry = 0;
+    while (!testAT()) {
+        Serial.print('.');
+        if (retry ++ >6) {
+            globalRetry +=1;
+            modemReset();
+            delay(500);
+            retry = 0;
+            Serial.println("restarting modem .");
+            logMessage("restarting modem .");
+            if (globalRetry > 10) {
+                Serial.println("Failed to reset modem AT test failed");
+                logMessage("Failed to reset modem, AT test failed");
+                // Instead of infinite loop we should restart ESP and modem
+                // logit to SD
+                //handleRestart();
+                modemReset();
+                //forcedReset();
+            }
+        }
+    }
+}
+
+void modemInitProcedure(){
+    while (!modemInit()) {
+        globalRetry +=1;
+        if (globalRetry >5){
+            Serial.println("Failed to initialize modem.");
+            logMessage("Failed to initialize modem");
+            modemReset();
+            //forcedReset();
+        }
+    }
+}
+
+bool testAT()
+{
+    bool testATResult;
+    testATResult= sendATCommand("AT", "OK", 1000, 1, true);  
+    Serial.print(" test AT = ");
+    Serial.println(testATResult);
+    return testATResult;
+}
+
+bool isConnectionOpen() {
+    Serial1.println("AT+CAOPEN?");
+    unsigned long startTime = millis();
+    int i = 0;
+
+    // Read response
+    while (millis() - startTime < 1000) {
+        while (Serial1.available()) {
+            char c = Serial1.read();
+            if (i < sizeof(responseBuffer) - 1) {
+                responseBuffer[i++] = c;
+            }
+            delay(3);
+        }
+    }
+    responseBuffer[i] = '\0'; // Null-terminate the response
+
+    // Check if connection is already open
+    if (strstr(responseBuffer, "0,0,UDP") != nullptr) { // Adjust based on expected response
+        return true;
+    }
+
+    //Serial.println("Connection is not open.");
+    logMessage("Connection is not open.");
+    return false;
+}
+
+bool sendUDP(const uint8_t* data, size_t len) {
+    char command[100];
+    if (!isConnectionOpen()) {
+        // Open connection
+        snprintf(command, sizeof(command), "AT+CAOPEN=0,0,\"UDP\",\"%s\",%d", SERVER_IP, SERVER_PORT);
+        if (!sendATCommand(command, "OK", 1000, 1, true)) {
+            Serial.println("Failed to open connection.");
+            logMessage("Failed to open connection.");
+            return false;
+        }
+        delay(1000); // Wait for the connection to stabilize
+    }
+    snprintf(command, sizeof(command), "AT+CASEND=0,%d", len);
+    sendATCommand(command, ">", 1000, 1, false);
+    Serial1.write(data, len);
+    delay(50);
+    //Serial.println(rtc.getTime());          //  (String) 15:24:38
+    return getATResponse("OK");  
+}
+
+bool sendATCommand(const char* command, const char* expectedResponse, unsigned long timeout, int retries, bool test) {
+    
+    for (int attempt = 0; attempt < retries; attempt++) {
+        Serial1.println(command); // Send the command to the modem
+        unsigned long startTime = millis();
+        int i = 0; // Index for filling the buffer
+
+        // Read response until timeout
+        while (millis() - startTime < timeout) {
+            while (Serial1.available()) {
+                char c = Serial1.read(); // Read incoming character
+                if (i < sizeof(responseBuffer) - 1) { // Ensure we don't overflow the buffer
+                    responseBuffer[i++] = c;
+                }
+                Serial.print(c); // Print the character for debugging
+                delay(3); // Slight delay to ensure data is properly read
+            }
+        }
+
+        responseBuffer[i] = '\0'; // Null-terminate the response string
+
+        if (test) {
+            // Check if the expected response exists in the reply
+            if (strstr(responseBuffer, expectedResponse) != nullptr) {
+                return true; // Command succeeded
+            } else {
+                logMessage("Expected response not found.");
+                return false;
+            }
+        } else {
+            // just return true if not testing response;  response is already printed
+            return true;
+        }
+
+        // Log the retry attempt
+        Serial.print("AT command failed: ");
+        Serial.print(command);
+        Serial.print(", retrying... (Attempt ");
+        Serial.print(attempt + 1);
+        Serial.println(")");
+        logMessage("AT command failed: ");
+        logMessage(command);
+    }
+
+    // Command failed after all retries
+    //Serial.println("AT command failed after retries.");
+    logMessage("AT command failed after retries.");
+    return false;
+}
+
+bool getATResponse(const char* expectedResponse) {
+    int i=0;
+    while (Serial1.available()) {
+        char c = Serial1.read(); // Read incoming character
+        if (i < sizeof(responseBuffer) - 1) { // Ensure we don't overflow the buffer (this is global buffer)
+        responseBuffer[i++] = c;
+        }
+        Serial.print(c); // Print the character for debugging
+        delay(3); // Slight delay to ensure data is properly read
+    }
+    //Serial.println();
+    responseBuffer[i] = '\0';
+    if (strstr(responseBuffer, expectedResponse) != nullptr) {
+        return true; // Command succeeded
+    } 
+    else {
+        return false ;
+    }
+}
+
+String getRTCTime(){
+    return rtc.getTime();
+}
+int  getRTCHour() {
+    return rtc.getHour(true);
+}
+
+void setRTCTimeStruct(struct tm timeinfo){
+    rtc.setTimeStruct(timeinfo);
+} 
+unsigned long getEpoch(){
+    return rtc.getEpoch();
+}
+
+bool extractTimestamp(char inputBuffer[256], char outputBuffer[100], size_t outputBufferSize) {
+    const char* startToken = "+CCLK: \"";
+    char* startPtr = strstr(inputBuffer, startToken); // Find the start of the timestamp
+    if (startPtr) {
+        startPtr += strlen(startToken); // Move pointer past "+CCLK: \""
+        char* endPtr = strchr(startPtr, '\"'); // Find the closing quote
+        if (endPtr) {
+            size_t length = endPtr - startPtr; // Calculate the length of the substring
+            if (length < outputBufferSize) { // Ensure it fits in the result buffer
+                strncpy(outputBuffer, startPtr, length); // Copy substring
+                outputBuffer[length] = '\0'; // Null-terminate the result
+                //Serial.println(outputBuffer);
+                return true;
+            } else {
+                strncpy(outputBuffer, "ERR: TOO LARGE", outputBufferSize - 1);
+                outputBuffer[outputBufferSize - 1] = '\0'; // Null-terminate
+                logMessage(outputBuffer);
+                return false;
+            }
+        } else {
+            strncpy(outputBuffer, "ERR: NO END QUOTE", outputBufferSize - 1);
+            outputBuffer[outputBufferSize - 1] = '\0'; // Null-terminate
+            logMessage(outputBuffer);
+            return false;
+        }
+    } else {
+        strncpy(outputBuffer, "ERR: TOKEN NOT FOUND", outputBufferSize - 1);
+        outputBuffer[outputBufferSize - 1] = '\0'; // Null-terminate
+        logMessage(outputBuffer);
+        return false;
+    }
+}
+
+bool setTime() {
+    sendATCommand("AT+CNTP=\"pool.ntp.org\",0,0,2", "OK", 2000, 1, false);
+    delay(200);
+    sendATCommand("AT+CNTP", "OK", 2000, 1, false);
+    delay(400);
+    sendATCommand("AT+CCLK?", "OK", 1000, 1, false);
+    char outputBuffer[100];
+    size_t outputBufferSize;
+    Serial.println("Extracting timestamp from responseBuffer...");
+    Serial.println(responseBuffer);
+    int year, month, day, hour, minute, second;
+    if (extractTimestamp(responseBuffer, outputBuffer, sizeof(outputBuffer))){   // extracting timestamp data from responseBuffer to outputBuffer
+        if (sscanf(outputBuffer, "%d/%d/%d,%d:%d:%d:%d", &year, &month, &day, &hour, &minute, &second) == 6) {
+            // Adjust year to full year (e.g., 25 -> 2025)
+            if (year > 60){
+                logMessage( "No update from network");
+                return false;
+            } else {
+                year += 2000;
+                // Set the RTC
+                struct tm timeinfo;
+                timeinfo.tm_year = year - 1900; // tm_year is years since 1900
+                timeinfo.tm_mon = month - 1;    // tm_mon is 0-based
+                timeinfo.tm_mday = day;
+                timeinfo.tm_hour = hour;
+                timeinfo.tm_min = minute;
+                timeinfo.tm_sec = second;
+                timeinfo.tm_isdst = -1; // Not considering daylight saving time
+                setRTCTimeStruct(timeinfo); 
+                
+                Serial.print("Network time set: ");
+                Serial.println(getRTCTime());
+                logMessage("Network time set: ");
+                return true;
+            }
+        } else {
+            Serial.println("Failed to parse network time.");
+            logMessage("Failed to parse network time.");
+            return false;
+        }
+    }
+    else{
+    Serial.println("Can't extract time!");   
+    logMessage("Can't extract time!");
+    return false; 
+    }
+
+}
